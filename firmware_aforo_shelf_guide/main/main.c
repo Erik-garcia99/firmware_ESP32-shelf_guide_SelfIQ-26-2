@@ -17,6 +17,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include "esp_log.h"
+#include "esp_mac.h"
 #include "esp_system.h"
 #include "nvs.h"
 #include "nvs_flash.h"
@@ -121,8 +122,7 @@ static bool fetch_wifi(char *ssid, char *password) {
 }
 
 
-static bool discover_broker(char *ip, uint16_t *port) {
-  const char *hosts[] = {"selfiq-gateway", "raspberrypi", "rackiq-gateway"};
+static bool discover_broker(char *ip, uint16_t *port) {  const char *hosts[] = {"selfiq-gateway", "raspberrypi", "rackiq-gateway"};
   if (mdns_init() != ESP_OK) return false;
   bool found = false;
   for (int i = 0; i < (int)(sizeof(hosts) / sizeof(hosts[0])) && !found; ++i) {
@@ -148,6 +148,25 @@ static bool discover_broker(char *ip, uint16_t *port) {
   return found;
 }
 
+static bool provision_mqtt_credentials(void) {
+  uint8_t mac[MAC_BINARY_SIZE];
+  if (esp_read_mac(mac, ESP_MAC_WIFI_STA) != ESP_OK)
+    return false;
+  char text[MAC_TEXT_SIZE];
+  snprintf(text, sizeof(text), "%02X:%02X:%02X:%02X:%02X:%02X",
+           mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+  uint8_t blob[MQTT_CRED_BLOB_MAX];
+  int n = tcp_exchange_bulk(TCP_MQTT_CREDS_REQUEST_OP, (const uint8_t *)text,
+                           strlen(text), blob, sizeof(blob));
+  if (n <= 0) {
+    ESP_LOGW(TAG, "[MQTT] el gateway no entregó credenciales; se reintenta al reabrir la ventana");
+    return false;
+  }
+  esp_err_t err = mqtt_store_credentials(blob, (size_t)n);
+  ESP_LOGI(TAG, "[MQTT] credenciales TLS del nodo: %s", esp_err_to_name(err));
+  return err == ESP_OK;
+}
+
 void app_main(void) {
   /* Do not erase NVS automatically: identity/pending configuration matter. */
   esp_err_t err = nvs_flash_init();
@@ -166,6 +185,20 @@ void app_main(void) {
   unsigned rounds = 0;
   TickType_t last_probe = 0, last_mqtt = 0;
   while (1) {
+    /* Sin credenciales MQTT el nodo no puede operar: buscar el AP de
+     * aprovisionamiento aunque ya haya una Wi-Fi de tienda guardada. */
+    if (!mqtt_credentials_present() && !on_ap) {
+      mqtt_network_stop();
+      if (wifi_set_credentials(SSID_RPI, PSWD_RPI) == ESP_OK && wifi_wait()) {
+        on_ap = true; last_probe = 0; last_mqtt = 0;
+        ESP_LOGI(TAG, "[NETWORK] AP de aprovisionamiento MQTT listo");
+      } else {
+        ESP_LOGW(TAG, "[MQTT] AP no disponible; se reintenta en 30 s");
+        wifi_connect_saved();
+        vTaskDelay(pdMS_TO_TICKS(30000));
+      }
+      continue;
+    }
     if (!esp_wifi.connected) {
       mqtt_network_stop();
       if (!on_ap && rounds < WIFI_NETWORK_ROUNDS) {
@@ -187,7 +220,7 @@ void app_main(void) {
       }
       if (wifi_set_credentials(SSID_RPI, PSWD_RPI) == ESP_OK && wifi_wait()) {
         on_ap = true; last_probe = 0; last_mqtt = 0;
-        ESP_LOGI(TAG, "[NETWORK] LOCAL_AP_READY; broker %s:1883", RPI_IP_SETUP);
+        ESP_LOGI(TAG, "[NETWORK] LOCAL_AP_READY; broker %s:8883", RPI_IP_SETUP);
       } else {
         /* If gateway is absent, occasionally try saved router again. */
         on_ap = false; rounds = 0;
@@ -206,7 +239,10 @@ void app_main(void) {
         mqtt_register_start(ip, port); // can change broker without losing queued events
       } else ESP_LOGW(TAG, "[MQTT] BROKER_NOT_FOUND; nuevo intento en 60s");
     }
-    if (on_ap && (!last_probe || now - last_probe >= pdMS_TO_TICKS(TCP_UPDATE_TIMEOUT_MS))) {
+    TickType_t probe_period = mqtt_credentials_present()
+                                 ? pdMS_TO_TICKS(TCP_UPDATE_TIMEOUT_MS)
+                                 : pdMS_TO_TICKS(10000);
+    if (on_ap && (!last_probe || now - last_probe >= probe_period)) {
       last_probe = now;
       
       uint8_t state[TCP_STATUS_BUFFER_SIZE];
@@ -217,6 +253,7 @@ void app_main(void) {
         if (state[6] == TCP_STATUS_WIFI_UPDATE_ACTION) {
           char ssid[SSID_LEN_MAX + TEXT_TERMINATOR_SIZE], password[PSWD_LEN_MAX + TEXT_TERMINATOR_SIZE];
           if (fetch_wifi(ssid, password)) {
+            provision_mqtt_credentials();
             mqtt_network_stop();
             if (wifi_set_credentials(ssid, password) == ESP_OK && wifi_wait()) {
               err = save_credentials(eWIFI_CRED); // commit ONLY after connection succeeds
